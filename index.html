@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>RemoteFL prototype</title>
+<style>
+  body { margin: 0; background: #111; color: #ddd; font: 14px system-ui; }
+  video { display: block; width: 100%; }
+  header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 8px 12px; min-height: 36px; }
+  button, input { font: inherit; padding: 6px 14px; }
+  video:focus { outline: 2px solid #e80; outline-offset: -2px; }
+  pre { margin: 12px; white-space: pre-wrap; }
+</style>
+<header>
+  <form id="form"><label>Your name <input id="name" maxlength="30" autocomplete="nickname"></label> <button id="join">Join</button></form>
+  <button id="control" hidden></button>
+  <span id="status" role="status"></span>
+</header>
+<video id="video" autoplay playsinline tabindex="-1"></video>
+<details><summary>Statistics</summary><pre id="text"></pre></details>
+<script>
+"use strict";
+// The secret of the link stays after the #, so it is never in a request.
+// ?auto joins without a click, for automated runs.
+const $ = id => document.getElementById(id);
+const CELL = 40, state = { browser: navigator.userAgent.replace(/^Mozilla\/5.0 /, ""), reconnections: 0 };
+const secret = location.hash.slice(1);
+let name = "", context, analysers = [], latencies = [], previous, pass, test = false, channel, controlling = false;
+
+function show(status) {
+  state.status = status;
+  $("status").textContent = controlling ? "You control FL Studio" : status;
+  $("text").textContent = JSON.stringify(state, null, 1);
+}
+
+// Remote control. The host decides: the page only shows the state it receives.
+function setControl(now) {
+  controlling = now === "granted";
+  const button = $("control");
+  button.textContent = controlling ? "Give the control back" : now === "waiting" ? "Waiting for the host" : "Request control";
+  button.disabled = now === "waiting";
+  $("video").tabIndex = controlling ? 0 : -1;
+  if (controlling) $("video").focus();
+  show({ granted: "connected", waiting: "waiting for the host", refused: "the host refused", busy: "someone else has the control", ended: "the control ended" }[now] ?? "connected");
+}
+function send(message) { if (channel?.readyState === "open") channel.send(JSON.stringify(message)); }
+$("control").onclick = () => {
+  if (controlling) return send({ type: "give-back" });
+  setControl("waiting");
+  send({ type: "request" });
+};
+function where(e) {
+  const r = $("video").getBoundingClientRect();
+  const clamp = v => Math.min(1, Math.max(0, v));
+  return { x: clamp((e.clientX - r.left) / r.width), y: clamp((e.clientY - r.top) / r.height) };
+}
+{
+  const video = $("video");
+  const on = (target, name, action) => target.addEventListener(name, e => {
+    if (!controlling) return;
+    e.preventDefault();
+    action(e);
+  }, { passive: false });
+  let move;
+  // One position per displayed picture is enough.
+  const flush = () => { if (move) send(move); move = undefined; };
+  on(video, "pointermove", e => { if (!move) requestAnimationFrame(flush); move = { type: "pointer", ...where(e) }; });
+  on(video, "pointerdown", e => {
+    video.focus();
+    video.setPointerCapture(e.pointerId);
+    flush();
+    if (e.button <= 2) send({ type: "button", button: e.button, down: true, ...where(e) });
+  });
+  on(video, "pointerup", e => { flush(); if (e.button <= 2) send({ type: "button", button: e.button, down: false, ...where(e) }); });
+  on(video, "wheel", e => {
+    const lines = e.deltaMode === 1 ? e.deltaY * 40 : e.deltaY; // 120 per notch
+    send({ type: "wheel", amount: -Math.round(lines * 1.2), ...where(e) });
+  });
+  on(video, "contextmenu", () => {});
+  on(video, "keydown", e => send({ type: "key", code: e.code, down: true }));
+  on(video, "keyup", e => send({ type: "key", code: e.code, down: false }));
+  for (const [target, name] of [[video, "blur"], [video, "pointercancel"], [window, "blur"]])
+    target.addEventListener(name, () => { if (controlling) send({ type: "release" }); });
+}
+
+// Finds the host through several public Nostr relays, which only see encrypted messages: the offer
+// of this page, then the answer of the host. rendezvous.rs has the same list, names and limits.
+const RELAYS = ["wss://relay.primal.net", "wss://nos.lol", "wss://nostr.mom", "wss://relay.snort.social", "wss://relay.nostr.net"];
+const KIND = 25042;
+class Relays {
+  id = hex(crypto.getRandomValues(new Uint8Array(16)));
+  sockets = [];
+  pending = [];
+  constructor() { this.start(); }
+  async start() {
+    const derive = purpose => crypto.subtle.digest("SHA-256", new TextEncoder().encode(`remotefl ${purpose} ${secret}`));
+    this.room = hex(await derive("room"));
+    this.key = await crypto.subtle.importKey("raw", await derive("key"), "AES-GCM", false, ["encrypt", "decrypt"]);
+    this.curve = await import("./secp256k1.js");
+    if (this.done) return;
+    for (const url of RELAYS) {
+      const socket = new WebSocket(url);
+      this.sockets.push(socket);
+      socket.onmessage = e => this.receive(e.data);
+      socket.onopen = () => {
+        socket.send(JSON.stringify(["REQ", "page", { kinds: [KIND], "#d": [this.room], since: Math.floor(Date.now() / 1000) - 120 }]));
+        for (const event of this.pending) socket.send(event);
+      };
+    }
+    this.onready();
+  }
+  async send(message) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const clear = new TextEncoder().encode(JSON.stringify({ ...message, to: "host", id: this.id, at: Math.floor(Date.now() / 1000) }));
+    const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, this.key, clear));
+    const content = btoa(String.fromCharCode(...iv, ...sealed));
+    const { schnorr, utils } = this.curve;
+    const author = utils.randomSecretKey(), pubkey = hex(await schnorr.getPublicKey(author));
+    const created_at = Math.floor(Date.now() / 1000), tags = [["d", this.room]];
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify([0, pubkey, created_at, KIND, tags, content]))));
+    const sig = hex(await schnorr.signAsync(hash, author));
+    const event = JSON.stringify(["EVENT", { id: hex(hash), pubkey, created_at, kind: KIND, tags, content, sig }]);
+    this.pending.push(event);
+    for (const socket of this.sockets) if (socket.readyState === 1) socket.send(event);
+  }
+  async receive(data) {
+    try {
+      const [kind, , event] = JSON.parse(data);
+      if (kind !== "EVENT" || this.done) return;
+      const bytes = Uint8Array.from(atob(event.content), c => c.charCodeAt(0));
+      const clear = await crypto.subtle.decrypt({ name: "AES-GCM", iv: bytes.subarray(0, 12) }, this.key, bytes.subarray(12));
+      const message = JSON.parse(new TextDecoder().decode(clear));
+      // Every relay brings the same answer.
+      if (message.to !== this.id || this.done) return;
+      // Nothing more to say: the two computers now talk directly.
+      this.close();
+      this.onanswer(message);
+    } catch { /* not from the host */ }
+  }
+  close() { this.done = true; for (const socket of this.sockets) socket.close(); }
+}
+function hex(bytes) { return Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join(""); }
+
+function connect() {
+  const relays = new Relays();
+  const pc = new RTCPeerConnection({ bundlePolicy: "max-bundle", iceServers: [{ urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] }] });
+  let timer, over = false;
+  const retry = why => {
+    if (over) return;
+    over = true;
+    // Never restored by itself after a cut.
+    controlling = false;
+    $("control").hidden = true;
+    clearInterval(timer);
+    pc.close();
+    relays.close();
+    state.reconnections++;
+    show(why + ", reconnecting");
+    setTimeout(connect, 1000);
+  };
+  pc.onconnectionstatechange = () => {
+    show(pc.connectionState);
+    if (pc.connectionState === "failed") retry("connection failed");
+  };
+  const stream = new MediaStream();
+  pc.ontrack = e => {
+    stream.addTrack(e.track);
+    if (e.track.kind === "audio" && context) listen(e.track);
+    $("video").srcObject = stream;
+  };
+  relays.onready = async () => {
+    channel = pc.createDataChannel("input");
+    channel.onopen = () => { $("control").hidden = test; setControl("ended"); show("connected"); };
+    channel.onmessage = async e => setControl(typeof e.data === "string" ? e.data : new TextDecoder().decode(e.data));
+    pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
+    const offer = await pc.createOffer();
+    // Without stereo=1, browsers decode Opus in mono.
+    offer.sdp = offer.sdp.replace(/useinbandfec=1/g, "useinbandfec=1;stereo=1;sprop-stereo=1");
+    await pc.setLocalDescription(offer);
+    // One exchange with every candidate, rather than sending them one by one.
+    if (pc.iceGatheringState !== "complete") await new Promise(done => {
+      pc.onicegatheringstatechange = () => pc.iceGatheringState === "complete" && done();
+      setTimeout(done, 2000);
+    });
+    if (!pass) show("waiting for the host");
+    relays.send({ pass, name, offer: pc.localDescription.sdp });
+  };
+  relays.onanswer = async message => {
+    if (message.error) {
+      over = true;
+      pc.close();
+      return show(message.error);
+    }
+    ({ pass, test } = message);
+    await pc.setRemoteDescription({ type: "answer", sdp: message.answer });
+    previous = undefined;
+    timer = setInterval(() => measure(pc), 2000);
+  };
+}
+
+// Level of the 440 Hz and 660 Hz tones on each side: left should only hold the first one.
+function listen(track) {
+  const source = context.createMediaStreamSource(new MediaStream([track]));
+  const splitter = context.createChannelSplitter(2);
+  source.connect(splitter);
+  analysers = [0, 1].map(channel => {
+    const a = context.createAnalyser();
+    a.fftSize = 8192;
+    splitter.connect(a, channel);
+    return a;
+  });
+}
+function level(analyser, hertz) {
+  const data = new Float32Array(analyser.frequencyBinCount);
+  analyser.getFloatFrequencyData(data);
+  return Math.round(data[Math.round(hertz * analyser.fftSize / context.sampleRate)]);
+}
+
+const canvas = new OffscreenCanvas(16 * CELL, CELL);
+const pixels = canvas.getContext("2d", { willReadFrequently: true });
+// Delay between the drawing of a picture and its display. Only valid on the host PC (same clock).
+function readTime(_, frame) {
+  $("video").requestVideoFrameCallback(readTime);
+  if (!test || frame.width !== 1920) return;
+  pixels.drawImage($("video"), 0, 0, 16 * CELL, CELL, 0, 0, 16 * CELL, CELL);
+  const { data } = pixels.getImageData(0, CELL / 2, 16 * CELL, 1);
+  let sent = 0;
+  for (let bit = 0; bit < 16; bit++) if (data[(bit * CELL + CELL / 2) * 4] > 128) sent |= 1 << bit;
+  const shown = Math.round(performance.timeOrigin + frame.expectedDisplayTime);
+  latencies.push(((shown - sent) % 65536 + 65536) % 65536);
+}
+
+async function measure(pc) {
+  const now = {}, report = await pc.getStats();
+  for (const r of report.values()) {
+    if (r.type === "inbound-rtp") now[r.kind] = r;
+    if (r.type === "candidate-pair" && r.nominated) {
+      state.rtt_ms = r.currentRoundTripTime * 1000;
+      state.path = [r.localCandidateId, r.remoteCandidateId].map(id => report.get(id)).map(c => `${c?.candidateType} ${/^[\d.]+$/.test(c?.address) ? "IPv4" : c?.address?.includes(":") ? "IPv6" : "hidden"}`).join(" to ");
+    }
+  }
+  const { video: v, audio: a } = now;
+  if (previous?.video && v && a) {
+    const seconds = (v.timestamp - previous.video.timestamp) / 1000;
+    const per = (r, p, field) => 1000 * (r[field] - p[field]) / Math.max(1, r.jitterBufferEmittedCount - p.jitterBufferEmittedCount);
+    latencies.sort((x, y) => x - y);
+    Object.assign(state, {
+      fps: Math.round((v.framesDecoded - previous.video.framesDecoded) / seconds),
+      size: `${v.frameWidth}x${v.frameHeight}`,
+      decoder: v.decoderImplementation,
+      video_mbps: +((v.bytesReceived - previous.video.bytesReceived) * 8e-6 / seconds).toFixed(1),
+      audio_kbps: Math.round((a.bytesReceived - previous.audio.bytesReceived) * 8e-3 / seconds),
+      lost: v.packetsLost + a.packetsLost,
+      dropped: v.framesDropped, freezes: v.freezeCount,
+      concealed: a.concealedSamples,
+      video_buffer_ms: Math.round(per(v, previous.video, "jitterBufferDelay")),
+      audio_buffer_ms: Math.round(per(a, previous.audio, "jitterBufferDelay")),
+      picture_ms: { median: latencies[latencies.length >> 1], p99: latencies[Math.floor(latencies.length * .99)] },
+      left_db: analysers[0] && [level(analysers[0], 440), level(analysers[0], 660)],
+      right_db: analysers[1] && [level(analysers[1], 440), level(analysers[1], 660)],
+    });
+    latencies = [];
+  }
+  previous = now;
+  show(pc.connectionState);
+}
+
+$("form").onsubmit = e => {
+  e.preventDefault();
+  name = $("name").value;
+  $("form").remove();
+  context = new AudioContext({ sampleRate: 48000 });
+  $("video").requestVideoFrameCallback?.(readTime);
+  connect();
+};
+if (!/^[0-9a-f]{32}$/.test(secret)) {
+  $("form").remove();
+  show("this link is incomplete: ask the host for the whole link");
+} else if (new URLSearchParams(location.search).has("auto")) $("form").requestSubmit();
+</script>
+</html>
