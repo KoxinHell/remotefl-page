@@ -38,10 +38,11 @@ function setControl(now) {
   controlling = now === "granted";
   const button = $("control");
   button.textContent = controlling ? "Give the control back" : now === "waiting" ? "Waiting for the host" : "Request control";
-  button.disabled = now === "waiting";
+  // After too many refusals, the host is not asked again.
+  button.disabled = now === "waiting" || now === "denied";
   $("video").tabIndex = controlling ? 0 : -1;
   if (controlling) $("video").focus();
-  show({ granted: "connected", waiting: "waiting for the host", refused: "the host refused", busy: "someone else has the control", ended: "the control ended" }[now] ?? "connected");
+  show({ granted: "connected", waiting: "waiting for the host", refused: "the host refused", denied: "the host refused too many times", busy: "someone else has the control", ended: "the control ended" }[now] ?? "connected");
 }
 function send(message) { if (channel?.readyState === "open") channel.send(JSON.stringify(message)); }
 $("control").onclick = () => {
